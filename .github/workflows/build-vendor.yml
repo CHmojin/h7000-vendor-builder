@@ -18,7 +18,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git e2fsprogs erofs-utils android-sdk-libsparse-utils \
             attr selinux-utils zstd
-          echo "mkfs.erofs version:"
           mkfs.erofs --help 2>&1 | head -3 || true
 
       - name: Clone vendor blobs
@@ -27,7 +26,6 @@ jobs:
             https://github.com/EEBBK-QMUR-Devs/proprietary_vendor_eebbk_H7000.git \
             -b lineage-20-testing vendor_src
           echo "blobs: $(find vendor_src/proprietary -type f | wc -l)"
-          du -sh vendor_src/proprietary
 
       - name: Clone device tree
         run: |
@@ -35,38 +33,37 @@ jobs:
             https://github.com/EEBBK-QMUR-Devs/android_device_eebbk_H7000.git \
             -b lineage-20-testing device_src
 
-      - name: Build staging tree
-        run: python3 build_vendor.py
+      - name: Build staging tree (as root for chown/setfattr)
+        run: sudo python3 build_vendor.py
 
-      - name: Show stats
+      - name: Verify ownership and labels
         run: |
-          echo "=== staging ==="
-          du -sh staging
-          echo "files: $(find staging -type f | wc -l)"
-          ls -la staging/
-          echo "=== fs_config (前 15) ==="
-          head -15 fs_config
-          echo "=== file_contexts ==="
-          cat file_contexts
+          echo "=== 关键文件属主 ==="
+          stat -c '%n mode=%a uid=%u gid=%g' \
+            staging/bin/adsprpcd staging/build.prop staging/lib64 || true
+          echo "=== 属主分布 ==="
+          find staging -printf '%u:%g\n' | sort | uniq -c | sort -rn | head
+          echo "=== SELinux 标签抽查 ==="
+          getfattr -n security.selinux staging/bin/adsprpcd 2>&1 | head -3 || true
+          getfattr -n security.selinux staging/build.prop 2>&1 | head -3 || true
+          echo "=== fs_config 前 10 ==="
+          head -10 fs_config
 
       - name: Build erofs (新 fstab 要求)
         run: |
           set -x
-          # mkfs.erofs 1.4 (Ubuntu 22.04) 不支持 --mount-point
-          # 用 --file-contexts 设置 SELinux 标签, --force-uid/gid 兜底
+          # 不用 --all-root: 保留 staging 里 config.fs 指定的属主
+          # (AID_SYSTEM/AID_BLUETOOTH 等对 HAL 服务必需)
           sudo mkfs.erofs \
             -zlz4hc \
             -T 1700000000 \
-            --all-root \
             --file-contexts=file_contexts \
             vendor-erofs.img staging
           echo "exit=$?"
           ls -lh vendor-erofs.img
           set +x
-          echo "=== erofs 内容抽查 ==="
-          sudo dump.erofs vendor-erofs.img 2>&1 | head -25 || true
-          echo "=== erofs 文件数 ==="
-          sudo dump.erofs vendor-erofs.img 2>/dev/null | wc -l || true
+          echo "=== erofs 概要 ==="
+          sudo dump.erofs vendor-erofs.img 2>&1 | head -12 || true
 
       - name: Build ext4 (兼容旧内核)
         run: |
@@ -77,10 +74,10 @@ jobs:
           sudo e2fsck -fy vendor-ext4.img || true
           ls -lh vendor-ext4.img
           set +x
-          echo "=== ext4 根目录 ==="
-          debugfs -R "ls -l /" vendor-ext4.img 2>&1 | head -25 || true
-          echo "=== ext4 文件数 ==="
-          debugfs -R "ls -p /lib64" vendor-ext4.img 2>/dev/null | wc -l || true
+          echo "=== ext4 属主验证 ==="
+          debugfs -R "stat /bin/adsprpcd" vendor-ext4.img 2>&1 | head -8 || true
+          echo "=== ext4 SELinux 验证 ==="
+          debugfs -R "ea_list /build.prop" vendor-ext4.img 2>&1 | head -6 || true
 
       - name: Upload erofs
         uses: actions/upload-artifact@v4
