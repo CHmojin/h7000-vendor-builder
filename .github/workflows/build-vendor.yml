@@ -18,13 +18,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git e2fsprogs erofs-utils android-sdk-libsparse-utils \
             attr selinux-utils zstd
+          echo "mkfs.erofs version:"
+          mkfs.erofs --help 2>&1 | head -3 || true
 
       - name: Clone vendor blobs
         run: |
           git clone --depth 1 \
             https://github.com/EEBBK-QMUR-Devs/proprietary_vendor_eebbk_H7000.git \
             -b lineage-20-testing vendor_src
-          echo "files: $(find vendor_src/proprietary -type f | wc -l)"
+          echo "blobs: $(find vendor_src/proprietary -type f | wc -l)"
           du -sh vendor_src/proprietary
 
       - name: Clone device tree
@@ -40,32 +42,45 @@ jobs:
         run: |
           echo "=== staging ==="
           du -sh staging
-          find staging -type f | wc -l
-          echo "=== 顶层 ==="
+          echo "files: $(find staging -type f | wc -l)"
           ls -la staging/
-          echo "=== fs_config 前 20 ==="
-          head -20 fs_config
+          echo "=== fs_config (前 15) ==="
+          head -15 fs_config
           echo "=== file_contexts ==="
           cat file_contexts
 
       - name: Build erofs (新 fstab 要求)
         run: |
-          # erofs: 只读压缩, Android 11+ vendor 默认格式
-          sudo mkfs.erofs -zlz4hc -T 1700000000 --mount-point=/vendor \
-            -x 1 vendor-erofs.img staging 2>&1 | tail -20 || \
-          sudo mkfs.erofs -zlz4hc -T 1700000000 vendor-erofs.img staging 2>&1 | tail -20
+          set -x
+          # mkfs.erofs 1.4 (Ubuntu 22.04) 不支持 --mount-point
+          # 用 --file-contexts 设置 SELinux 标签, --force-uid/gid 兜底
+          sudo mkfs.erofs \
+            -zlz4hc \
+            -T 1700000000 \
+            --all-root \
+            --file-contexts=file_contexts \
+            vendor-erofs.img staging
+          echo "exit=$?"
           ls -lh vendor-erofs.img
+          set +x
           echo "=== erofs 内容抽查 ==="
-          sudo dump.erofs vendor-erofs.img 2>/dev/null | head -30 || true
+          sudo dump.erofs vendor-erofs.img 2>&1 | head -25 || true
+          echo "=== erofs 文件数 ==="
+          sudo dump.erofs vendor-erofs.img 2>/dev/null | wc -l || true
 
       - name: Build ext4 (兼容旧内核)
         run: |
+          set -x
           truncate -s 838860800 vendor-ext4.img
           sudo mkfs.ext4 -b 4096 -m 0 -F -L vendor -d staging vendor-ext4.img
+          echo "exit=$?"
           sudo e2fsck -fy vendor-ext4.img || true
           ls -lh vendor-ext4.img
-          echo "=== ext4 内容抽查 ==="
-          debugfs -R "ls -l /" vendor-ext4.img 2>/dev/null | head -25 || true
+          set +x
+          echo "=== ext4 根目录 ==="
+          debugfs -R "ls -l /" vendor-ext4.img 2>&1 | head -25 || true
+          echo "=== ext4 文件数 ==="
+          debugfs -R "ls -p /lib64" vendor-ext4.img 2>/dev/null | wc -l || true
 
       - name: Upload erofs
         uses: actions/upload-artifact@v4
