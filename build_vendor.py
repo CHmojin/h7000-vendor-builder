@@ -4,13 +4,15 @@
 组装 H7000 vendor 分区目录树 (staging)
 
 输入:
-  vendor_src/   <- proprietary_vendor_eebbk_H7000 (lineage-20-testing)
-  device_src/   <- android_device_eebbk_H7000 (lineage-20-testing)
+  vendor_src/        <- proprietary_vendor_eebbk_H7000 (lineage-20-testing)
+  device_src/        <- android_device_eebbk_H7000 (lineage-20-testing)
+  selinux_labels.json <- 从真实编译 vendor.img 提取的 路径->标签 映射(必要修正)
 输出:
   staging/      <- vendor 分区内容
   fs_config     <- mkfs 用的权限表
 """
 import os, re, sys, shutil, subprocess
+from collections import Counter
 
 VENDOR_SRC = 'vendor_src'
 DEVICE_SRC = 'device_src'
@@ -154,6 +156,7 @@ def caps_to_mask(s):
 
 # ---------------------------------------------------------------- 3. SELinux
 SELINUX_RULES = []       # [(regex, label)]
+LABEL_MAP = {}           # 路径 -> 标签 (来自真实编译镜像)
 SELINUX_WARNED = False
 DEFAULT_LABEL = 'u:object_r:vendor_file:s0'
 
@@ -203,8 +206,39 @@ def load_selinux_rules():
     return rules
 
 
+def load_label_map():
+    """selinux_labels.json: 从真实编译的 vendor.img 提取的 路径 -> 标签 映射。
+
+    只收录非 vendor_file 的条目(必要修正), 覆盖:
+      - *_exec               bin/ 下需要 domain 转换的可执行文件
+      - same_process_hal_file  HAL 库
+      - vendor_configs_file    /etc 配置
+    """
+    p = 'selinux_labels.json'
+    if not os.path.isfile(p):
+        return {}
+    try:
+        import json
+        data = json.load(open(p, encoding='utf8'))
+        # 归一化: JSON 里是 "/bin/xxx", 匹配时用 "bin/xxx"
+        out = {}
+        for k, v in data.items():
+            k2 = k[1:] if k.startswith('/') else k
+            out[k2] = v
+        return out
+    except Exception as ex:
+        print(f'    !! 读取 {p} 失败: {ex}')
+        return {}
+
+
 def selinux_label_for(rel):
-    """按 file_contexts 规则匹配, 返回 label"""
+    """标签解析优先级:
+       1. selinux_labels.json 精确匹配 (来自真实编译镜像, 最可信)
+       2. device tree file_contexts 规则
+       3. 默认 vendor_file
+    """
+    if rel in LABEL_MAP:
+        return LABEL_MAP[rel]
     for rx, label in SELINUX_RULES:
         if rx.match(rel):
             return label
@@ -289,12 +323,21 @@ def main():
         'ro.vendor.build.tags=test-keys\n')
 
     P('[7] 加载 SELinux 规则')
-    global SELINUX_RULES
+    global SELINUX_RULES, LABEL_MAP
     SELINUX_RULES = load_selinux_rules()
-    P(f'    规则 {len(SELINUX_RULES)} 条')
+    P(f'    file_contexts 规则 {len(SELINUX_RULES)} 条')
+    LABEL_MAP = load_label_map()
+    P(f'    精确标签映射 {len(LABEL_MAP)} 条 (来自真实编译镜像)')
+    if LABEL_MAP:
+        from collections import Counter
+        c = Counter(LABEL_MAP.values())
+        P('    映射标签种类:')
+        for lbl, n in c.most_common():
+            P(f'      {n:4}  {lbl}')
 
     P('[8] 应用权限/SELinux 并生成 fs_config')
     fsc = []
+    label_stats = Counter()
     for root, dirs, files in os.walk(STAGING):
         for name in dirs + files:
             p = os.path.join(root, name)
@@ -326,6 +369,7 @@ def main():
             if label:
                 try:
                     os.setxattr(p, 'security.selinux', label.encode() + b'\x00')
+                    label_stats[label] += 1
                 except OSError as ex:
                     if not SELINUX_WARNED:
                         P(f'    !! setxattr 失败(示例 {rel}): {ex}')
@@ -335,6 +379,9 @@ def main():
         for rel, mode, uid, gid, caps in sorted(fsc):
             f.write(f'{rel} {mode:o} {uid} {gid} {caps:x}\n')
     P(f'    条目 {len(fsc)}')
+    P(f'    实际写入标签 {sum(label_stats.values())} 个, {len(label_stats)} 种:')
+    for lbl, n in label_stats.most_common():
+        P(f'      {n:5}  {lbl}')
 
     P('[9] 生成 file_contexts')
     fc = os.path.join(DEVICE_SRC, 'sepolicy', 'vendor', 'file_contexts')
