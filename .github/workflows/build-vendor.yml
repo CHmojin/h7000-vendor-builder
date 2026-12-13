@@ -1,0 +1,90 @@
+name: Build H7000 vendor.img
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    name: build-vendor
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git e2fsprogs erofs-utils android-sdk-libsparse-utils \
+            attr selinux-utils zstd
+
+      - name: Clone vendor blobs
+        run: |
+          git clone --depth 1 \
+            https://github.com/EEBBK-QMUR-Devs/proprietary_vendor_eebbk_H7000.git \
+            -b lineage-20-testing vendor_src
+          echo "files: $(find vendor_src/proprietary -type f | wc -l)"
+          du -sh vendor_src/proprietary
+
+      - name: Clone device tree
+        run: |
+          git clone --depth 1 \
+            https://github.com/EEBBK-QMUR-Devs/android_device_eebbk_H7000.git \
+            -b lineage-20-testing device_src
+
+      - name: Build staging tree
+        run: python3 build_vendor.py
+
+      - name: Show stats
+        run: |
+          echo "=== staging ==="
+          du -sh staging
+          find staging -type f | wc -l
+          echo "=== 顶层 ==="
+          ls -la staging/
+          echo "=== fs_config 前 20 ==="
+          head -20 fs_config
+          echo "=== file_contexts ==="
+          cat file_contexts
+
+      - name: Build erofs (新 fstab 要求)
+        run: |
+          # erofs: 只读压缩, Android 11+ vendor 默认格式
+          sudo mkfs.erofs -zlz4hc -T 1700000000 --mount-point=/vendor \
+            -x 1 vendor-erofs.img staging 2>&1 | tail -20 || \
+          sudo mkfs.erofs -zlz4hc -T 1700000000 vendor-erofs.img staging 2>&1 | tail -20
+          ls -lh vendor-erofs.img
+          echo "=== erofs 内容抽查 ==="
+          sudo dump.erofs vendor-erofs.img 2>/dev/null | head -30 || true
+
+      - name: Build ext4 (兼容旧内核)
+        run: |
+          truncate -s 838860800 vendor-ext4.img
+          sudo mkfs.ext4 -b 4096 -m 0 -F -L vendor -d staging vendor-ext4.img
+          sudo e2fsck -fy vendor-ext4.img || true
+          ls -lh vendor-ext4.img
+          echo "=== ext4 内容抽查 ==="
+          debugfs -R "ls -l /" vendor-ext4.img 2>/dev/null | head -25 || true
+
+      - name: Upload erofs
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor-erofs
+          path: vendor-erofs.img
+
+      - name: Upload ext4
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor-ext4
+          path: vendor-ext4.img
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            fs_config
+            file_contexts
