@@ -25,19 +25,29 @@ def P(*a):
 
 # ---------------------------------------------------------------- 1. vendor.mk
 def parse_vendor_mk(path):
+    """解析 PRODUCT_COPY_FILES 的 src:dst 映射
+
+    vendor.mk 形如:
+        PRODUCT_COPY_FILES += \\
+            vendor/EEBBK/H7000/proprietary/a.so:$(TARGET_COPY_OUT_VENDOR)/lib/a.so \\
+            vendor/EEBBK/H7000/proprietary/b.so:$(TARGET_COPY_OUT_VENDOR)/lib/b.so
+
+    做法: 先把续行符去掉得到完整的逻辑行, 再用正则找所有
+    `<src>:<dst>` 对 (src 含 proprietary/, dst 含 TARGET_COPY_OUT_)。
+    """
     text = open(path, encoding='utf8', errors='replace').read()
-    text = re.sub(r'\\\s*\n', ' ', text)          # 合并续行
+    # 去掉续行符: 反斜杠 + 换行 -> 空格
+    text = text.replace('\\\n', ' ')
+    text = text.replace('\\\r\n', ' ')
+
     out = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith('#') or ':' not in line:
-            continue
-        if 'proprietary/' not in line:
-            continue
-        parts = line.split(':')
-        if len(parts) < 2:
-            continue
-        src, dst = parts[0].strip(), parts[1].strip().split()[0]
+    # 匹配: (含 proprietary/ 的路径) : (含 $(TARGET_COPY_OUT_ 的路径)
+    pat = re.compile(
+        r'([A-Za-z0-9_\-./]*proprietary/[^\s:]+)'      # src
+        r'\s*:\s*'
+        r'(\$\(TARGET_COPY_OUT_[A-Z_]+\)[^\s\\]+)')     # dst
+    for m in pat.finditer(text):
+        src, dst = m.group(1), m.group(2)
         dst = (dst.replace('$(TARGET_COPY_OUT_VENDOR)', 'vendor')
                   .replace('$(TARGET_COPY_OUT_SYSTEM_EXT)', 'system_ext')
                   .replace('$(TARGET_COPY_OUT_SYSTEM)', 'system')
@@ -46,11 +56,11 @@ def parse_vendor_mk(path):
         if dst.startswith('vendor/'):
             dst = dst[len('vendor/'):]
         else:
-            continue                              # system_ext 等不进 vendor 分区
-        m = re.search(r'proprietary/(.+)$', src)
-        if not m:
+            continue                        # system_ext 等不进 vendor 分区
+        sm = re.search(r'proprietary/(.+)$', src)
+        if not sm:
             continue
-        out.append((m.group(1), dst))
+        out.append((sm.group(1), dst))
     return out
 
 
@@ -80,7 +90,6 @@ def parse_config_fs(path):
     return rules, aids
 
 
-# AOSP 固定 UID
 AID = {
     'AID_ROOT': 0, 'AID_SYSTEM': 1000, 'AID_RADIO': 1001, 'AID_BLUETOOTH': 1002,
     'AID_GRAPHICS': 1003, 'AID_INPUT': 1004, 'AID_AUDIO': 1005, 'AID_CAMERA': 1006,
@@ -131,7 +140,9 @@ def caps_to_mask(s):
         return 0
     m = 0
     for tok in s.split():
-        bit = CAP.get(tok) or CAP.get(tok.replace('CAP_', ''))
+        bit = CAP.get(tok)
+        if bit is None:
+            bit = CAP.get(tok.replace('CAP_', ''))
         if bit is None:
             try:
                 bit = int(tok)
@@ -148,8 +159,18 @@ def main():
     os.makedirs(STAGING)
 
     P('[1] 解析 vendor.mk')
-    mappings = parse_vendor_mk(os.path.join(VENDOR_SRC, 'H7000-vendor.mk'))
+    mk = os.path.join(VENDOR_SRC, 'H7000-vendor.mk')
+    mappings = parse_vendor_mk(mk)
     P(f'    vendor 分区映射: {len(mappings)} 条')
+    if not mappings:
+        P('    !! 解析失败, 打印文件前 30 行:')
+        for i, l in enumerate(open(mk, encoding='utf8', errors='replace').read().splitlines()[:30], 1):
+            P(f'      {i:4} {l[:140]}')
+        LOG.close()
+        sys.exit(1)
+    P('    前 5 条:')
+    for s, d in mappings[:5]:
+        P(f'      {s[:60]:60} -> {d[:60]}')
 
     P('[2] 解析 config.fs')
     rules, extra_aids = parse_config_fs(os.path.join(DEVICE_SRC, 'config.fs'))
@@ -208,7 +229,7 @@ def main():
         'ro.vendor.build.type=userdebug\n'
         'ro.vendor.build.tags=test-keys\n')
 
-    P('[7] 应用权限 (chmod/chown) 并生成 fs_config')
+    P('[7] 应用权限并生成 fs_config')
     fsc = []
     for root, dirs, files in os.walk(STAGING):
         for name in dirs + files:
@@ -216,7 +237,6 @@ def main():
             rel = os.path.relpath(p, STAGING).replace('\\', '/')
             is_dir = os.path.isdir(p)
             mode, uid, gid, caps = (0o755 if is_dir else 0o644), 0, 0, 0
-            # 向上匹配 config.fs 规则
             probe, hit = rel, None
             while probe:
                 if probe in rules:
@@ -230,7 +250,7 @@ def main():
                 uid = aid_to_uid(hit.get('user'), extra_aids)
                 gid = aid_to_uid(hit.get('group'), extra_aids)
                 caps = caps_to_mask(hit.get('caps'))
-            elif rel.startswith('bin/') or rel.startswith('bin\\'):
+            elif rel.startswith('bin/'):
                 mode = 0o755
             os.chmod(p, mode)
             try:
