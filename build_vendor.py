@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+组装 H7000 vendor 分区目录树 (staging)
+
+输入:
+  vendor_src/   <- proprietary_vendor_eebbk_H7000 (lineage-20-testing)
+  device_src/   <- android_device_eebbk_H7000 (lineage-20-testing)
+输出:
+  staging/      <- vendor 分区内容
+  fs_config     <- mkfs 用的权限表
+"""
+import os, re, sys, shutil
+
+VENDOR_SRC = 'vendor_src'
+DEVICE_SRC = 'device_src'
+STAGING = 'staging'
+
+LOG = open('build.log', 'w', encoding='utf8')
+def P(*a):
+    s = ' '.join(str(x) for x in a)
+    print(s, flush=True)
+    LOG.write(s + '\n'); LOG.flush()
+
+
+# ---------------------------------------------------------------- 1. vendor.mk
+def parse_vendor_mk(path):
+    text = open(path, encoding='utf8', errors='replace').read()
+    text = re.sub(r'\\\s*\n', ' ', text)          # 合并续行
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or ':' not in line:
+            continue
+        if 'proprietary/' not in line:
+            continue
+        parts = line.split(':')
+        if len(parts) < 2:
+            continue
+        src, dst = parts[0].strip(), parts[1].strip().split()[0]
+        dst = (dst.replace('$(TARGET_COPY_OUT_VENDOR)', 'vendor')
+                  .replace('$(TARGET_COPY_OUT_SYSTEM_EXT)', 'system_ext')
+                  .replace('$(TARGET_COPY_OUT_SYSTEM)', 'system')
+                  .replace('$(TARGET_COPY_OUT_PRODUCT)', 'product')
+                  .replace('$(TARGET_COPY_OUT_ODM)', 'odm'))
+        if dst.startswith('vendor/'):
+            dst = dst[len('vendor/'):]
+        else:
+            continue                              # system_ext 等不进 vendor 分区
+        m = re.search(r'proprietary/(.+)$', src)
+        if not m:
+            continue
+        out.append((m.group(1), dst))
+    return out
+
+
+# ---------------------------------------------------------------- 2. config.fs
+def parse_config_fs(path):
+    rules, aids, cur = {}, {}, None
+    for line in open(path, encoding='utf8', errors='replace'):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        sec = re.match(r'^\[(.+)\]$', line)
+        if sec:
+            cur = sec.group(1)
+            if cur.startswith('AID_'):
+                aids[cur] = None
+            else:
+                rules[cur] = {}
+            continue
+        if ':' not in line or cur is None:
+            continue
+        k, v = [x.strip() for x in line.split(':', 1)]
+        if cur.startswith('AID_'):
+            if k == 'value':
+                aids[cur] = int(v)
+        else:
+            rules[cur][k] = v
+    return rules, aids
+
+
+# AOSP 固定 UID
+AID = {
+    'AID_ROOT': 0, 'AID_SYSTEM': 1000, 'AID_RADIO': 1001, 'AID_BLUETOOTH': 1002,
+    'AID_GRAPHICS': 1003, 'AID_INPUT': 1004, 'AID_AUDIO': 1005, 'AID_CAMERA': 1006,
+    'AID_LOG': 1007, 'AID_COMPASS': 1008, 'AID_MOUNT': 1009, 'AID_WIFI': 1010,
+    'AID_ADB': 1011, 'AID_INSTALL': 1012, 'AID_MEDIA': 1013, 'AID_DRM': 1014,
+    'AID_MDNS': 1015, 'AID_GPS': 1021, 'AID_MEDIA_RW': 1023, 'AID_MTP': 1024,
+    'AID_NFC': 1027, 'AID_SDCARD_R': 1028, 'AID_CLAT': 1029,
+    'AID_MEDIA_DRM': 1031, 'AID_PACKAGE_INFO': 1032, 'AID_LOGD': 1036,
+    'AID_SHARED_RELRO': 1037, 'AID_DBUS': 1038, 'AID_MEDIA_EX': 1040,
+    'AID_AUDIOSERVER': 1041, 'AID_METRICSD': 1043, 'AID_WEBSERV': 1044,
+    'AID_DEBUGGERD': 1045, 'AID_MEDIA_CODEC': 1046, 'AID_CAMERASERVER': 1047,
+    'AID_FIREWALL': 1048, 'AID_TRUNKS': 1049, 'AID_NVRAM': 1050,
+    'AID_SECURE_ELEMENT': 1051, 'AID_LMKD': 1052, 'AID_RFS': 1054,
+    'AID_SHELL': 2000, 'AID_CACHE': 2001, 'AID_DIAG': 2002,
+    'AID_NET_BW_ADMIN': 3001, 'AID_NET_BW_ACCT': 3002, 'AID_NET_BT_STACK': 3003,
+    'AID_INET': 3004, 'AID_NET_RAW': 3005, 'AID_NET_ADMIN': 3006,
+    'AID_NET_BW_STATS': 3007, 'AID_EVERYBODY': 9997, 'AID_MISC': 9998,
+    'AID_NOBODY': 9999,
+}
+
+def aid_to_uid(name, extra):
+    if name is None:
+        return 0
+    if name in AID:
+        return AID[name]
+    if name in extra and extra[name] is not None:
+        return extra[name]
+    try:
+        return int(name)
+    except (TypeError, ValueError):
+        return 0
+
+
+CAP = {
+    'CHOWN': 0, 'DAC_OVERRIDE': 1, 'DAC_READ_SEARCH': 2, 'FOWNER': 3, 'FSETID': 4,
+    'KILL': 5, 'SETGID': 6, 'SETUID': 7, 'SETPCAP': 8, 'LINUX_IMMUTABLE': 9,
+    'NET_BIND_SERVICE': 10, 'NET_BROADCAST': 11, 'NET_ADMIN': 12, 'NET_RAW': 13,
+    'IPC_LOCK': 14, 'IPC_OWNER': 15, 'SYS_MODULE': 16, 'SYS_RAWIO': 17,
+    'SYS_CHROOT': 18, 'SYS_PTRACE': 19, 'SYS_PACCT': 20, 'SYS_ADMIN': 21,
+    'SYS_BOOT': 22, 'SYS_NICE': 23, 'SYS_RESOURCE': 24, 'SYS_TIME': 25,
+    'SYS_TTY_CONFIG': 26, 'MKNOD': 27, 'LEASE': 28, 'AUDIT_WRITE': 29,
+    'AUDIT_CONTROL': 30, 'SETFCAP': 31, 'MAC_OVERRIDE': 32, 'MAC_ADMIN': 33,
+    'SYSLOG': 34, 'WAKE_ALARM': 35, 'BLOCK_SUSPEND': 36, 'AUDIT_READ': 37,
+}
+
+def caps_to_mask(s):
+    if not s:
+        return 0
+    m = 0
+    for tok in s.split():
+        bit = CAP.get(tok) or CAP.get(tok.replace('CAP_', ''))
+        if bit is None:
+            try:
+                bit = int(tok)
+            except ValueError:
+                continue
+        m |= (1 << bit)
+    return m
+
+
+# ---------------------------------------------------------------- main
+def main():
+    if os.path.exists(STAGING):
+        shutil.rmtree(STAGING)
+    os.makedirs(STAGING)
+
+    P('[1] 解析 vendor.mk')
+    mappings = parse_vendor_mk(os.path.join(VENDOR_SRC, 'H7000-vendor.mk'))
+    P(f'    vendor 分区映射: {len(mappings)} 条')
+
+    P('[2] 解析 config.fs')
+    rules, extra_aids = parse_config_fs(os.path.join(DEVICE_SRC, 'config.fs'))
+    P(f'    规则 {len(rules)} 条, 额外 AID {len(extra_aids)} 个')
+    for k, v in extra_aids.items():
+        P(f'      {k} = {v}')
+
+    P('[3] 复制文件')
+    copied, missing = 0, []
+    for src_rel, dst_rel in mappings:
+        src = os.path.join(VENDOR_SRC, 'proprietary', src_rel)
+        if not os.path.isfile(src):
+            missing.append(src_rel)
+            continue
+        dst = os.path.join(STAGING, dst_rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+        copied += 1
+    P(f'    成功 {copied} 个')
+    if missing:
+        P(f'    缺失 {len(missing)} 个 (前 20):')
+        for m in missing[:20]:
+            P(f'      {m}')
+
+    P('[4] 创建挂载点空目录')
+    for mp in ['bt_firmware', 'dsp', 'firmware_mnt', 'odm', 'rfs', 'lib/modules']:
+        os.makedirs(os.path.join(STAGING, mp), exist_ok=True)
+        P(f'    /vendor/{mp}')
+
+    P('[5] 复制 ueventd.rc')
+    ue = os.path.join(DEVICE_SRC, 'init', 'ueventd.qcom.rc')
+    if os.path.isfile(ue):
+        shutil.copy2(ue, os.path.join(STAGING, 'ueventd.rc'))
+        P('    ok')
+    else:
+        P(f'    !! 未找到 {ue}')
+
+    P('[6] 生成 build.prop')
+    open(os.path.join(STAGING, 'build.prop'), 'w').write(
+        '# hand-assembled vendor build.prop\n'
+        'ro.product.first_api_level=28\n'
+        'ro.vendor.build.security_patch=2018-08-05\n'
+        'ro.vendor.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi\n'
+        'ro.vendor.product.cpu.abilist32=armeabi-v7a,armeabi\n'
+        'ro.vendor.product.cpu.abilist64=arm64-v8a\n'
+        'ro.product.board=sdm660\n'
+        'ro.board.platform=sdm660\n'
+        'ro.sf.lcd_density=320\n'
+        'ro.product.vendor.brand=EEBBK\n'
+        'ro.product.vendor.device=H7000\n'
+        'ro.product.vendor.manufacturer=EEBBK\n'
+        'ro.product.vendor.model=S5\n'
+        'ro.product.vendor.name=lineage_H7000\n'
+        'ro.vendor.build.version.release=13\n'
+        'ro.vendor.build.version.sdk=33\n'
+        'ro.vendor.build.type=userdebug\n'
+        'ro.vendor.build.tags=test-keys\n')
+
+    P('[7] 应用权限 (chmod/chown) 并生成 fs_config')
+    fsc = []
+    for root, dirs, files in os.walk(STAGING):
+        for name in dirs + files:
+            p = os.path.join(root, name)
+            rel = os.path.relpath(p, STAGING).replace('\\', '/')
+            is_dir = os.path.isdir(p)
+            mode, uid, gid, caps = (0o755 if is_dir else 0o644), 0, 0, 0
+            # 向上匹配 config.fs 规则
+            probe, hit = rel, None
+            while probe:
+                if probe in rules:
+                    hit = rules[probe]; break
+                if '/' not in probe:
+                    break
+                probe = probe.rsplit('/', 1)[0]
+            if hit:
+                if 'mode' in hit:
+                    mode = int(hit['mode'], 8)
+                uid = aid_to_uid(hit.get('user'), extra_aids)
+                gid = aid_to_uid(hit.get('group'), extra_aids)
+                caps = caps_to_mask(hit.get('caps'))
+            elif rel.startswith('bin/') or rel.startswith('bin\\'):
+                mode = 0o755
+            os.chmod(p, mode)
+            try:
+                os.chown(p, uid, gid)
+            except PermissionError:
+                pass
+            fsc.append((rel, mode, uid, gid, caps))
+    with open('fs_config', 'w') as f:
+        for rel, mode, uid, gid, caps in sorted(fsc):
+            f.write(f'{rel} {mode:o} {uid} {gid} {caps:x}\n')
+    P(f'    条目 {len(fsc)}')
+
+    P('[8] 生成 file_contexts')
+    fc = os.path.join(DEVICE_SRC, 'sepolicy', 'vendor', 'file_contexts')
+    lines = []
+    if os.path.isfile(fc):
+        for l in open(fc, encoding='utf8', errors='replace'):
+            s = l.strip()
+            if s and not s.startswith('#'):
+                lines.append(s)
+    lines.append('/.* u:object_r:vendor_file:s0')
+    open('file_contexts', 'w').write('\n'.join(lines) + '\n')
+    P(f'    规则 {len(lines)} 条')
+
+    P('[9] 统计')
+    n = sz = 0
+    for root, dirs, files in os.walk(STAGING):
+        for name in files:
+            sz += os.path.getsize(os.path.join(root, name)); n += 1
+    P(f'    文件 {n} 个, {sz/1024/1024:.1f} MB')
+
+    LOG.close()
+    print('STAGING DONE')
+
+
+if __name__ == '__main__':
+    main()
