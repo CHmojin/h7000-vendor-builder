@@ -317,8 +317,10 @@ def main():
         'ro.product.vendor.manufacturer=EEBBK\n'
         'ro.product.vendor.model=S5\n'
         'ro.product.vendor.name=lineage_H7000\n'
-        'ro.vendor.build.version.release=13\n'
-        'ro.vendor.build.version.sdk=33\n'
+        '# blobs are from an Android 9 baseline (PRODUCT_SHIPPING_API_LEVEL=28),\n'
+        '# do not claim a newer Android version than the blobs actually are\n'
+        'ro.vendor.build.version.release=9\n'
+        'ro.vendor.build.version.sdk=28\n'
         'ro.vendor.build.type=userdebug\n'
         'ro.vendor.build.tags=test-keys\n')
 
