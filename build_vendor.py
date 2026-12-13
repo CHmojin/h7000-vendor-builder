@@ -10,7 +10,7 @@
   staging/      <- vendor 分区内容
   fs_config     <- mkfs 用的权限表
 """
-import os, re, sys, shutil
+import os, re, sys, shutil, subprocess
 
 VENDOR_SRC = 'vendor_src'
 DEVICE_SRC = 'device_src'
@@ -152,6 +152,65 @@ def caps_to_mask(s):
     return m
 
 
+# ---------------------------------------------------------------- 3. SELinux
+SELINUX_RULES = []       # [(regex, label)]
+SELINUX_WARNED = False
+DEFAULT_LABEL = 'u:object_r:vendor_file:s0'
+
+
+def _fc_to_regex(pattern):
+    """file_contexts 的 glob -> python 正则"""
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == '*':
+            if i + 1 < len(pattern) and pattern[i + 1] == '*':
+                out.append('.*'); i += 2
+                continue
+            out.append('[^/]*'); i += 1
+            continue
+        if ch == '?':
+            out.append('[^/]'); i += 1
+            continue
+        if ch == '.':
+            out.append(r'\.'); i += 1
+            continue
+        out.append(re.escape(ch)); i += 1
+    return '^' + ''.join(out) + '$'
+
+
+def load_selinux_rules():
+    """从 device tree 的 sepolicy/vendor/file_contexts 读规则"""
+    rules = []
+    fc = os.path.join(DEVICE_SRC, 'sepolicy', 'vendor', 'file_contexts')
+    if not os.path.isfile(fc):
+        return rules
+    for line in open(fc, encoding='utf8', errors='replace'):
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        parts = s.split()
+        if len(parts) < 2:
+            continue
+        pat, label = parts[0], parts[1]
+        # file_contexts 里的路径以 / 开头, 相对分区根
+        rel = pat[1:] if pat.startswith('/') else pat
+        # 去掉尾部的 (/.*)? 之类
+        try:
+            rules.append((re.compile(_fc_to_regex(rel)), label))
+        except re.error:
+            continue
+    return rules
+
+
+def selinux_label_for(rel):
+    """按 file_contexts 规则匹配, 返回 label"""
+    for rx, label in SELINUX_RULES:
+        if rx.match(rel):
+            return label
+    return DEFAULT_LABEL
+
+
 # ---------------------------------------------------------------- main
 def main():
     if os.path.exists(STAGING):
@@ -229,7 +288,12 @@ def main():
         'ro.vendor.build.type=userdebug\n'
         'ro.vendor.build.tags=test-keys\n')
 
-    P('[7] 应用权限并生成 fs_config')
+    P('[7] 加载 SELinux 规则')
+    global SELINUX_RULES
+    SELINUX_RULES = load_selinux_rules()
+    P(f'    规则 {len(SELINUX_RULES)} 条')
+
+    P('[8] 应用权限/SELinux 并生成 fs_config')
     fsc = []
     for root, dirs, files in os.walk(STAGING):
         for name in dirs + files:
@@ -255,15 +319,24 @@ def main():
             os.chmod(p, mode)
             try:
                 os.chown(p, uid, gid)
-            except PermissionError:
-                pass
+            except OSError as ex:
+                P(f'    !! chown 失败 {rel}: {ex}')
+            # SELinux 标签
+            label = selinux_label_for(rel)
+            if label:
+                try:
+                    os.setxattr(p, 'security.selinux', label.encode() + b'\x00')
+                except OSError as ex:
+                    if not SELINUX_WARNED:
+                        P(f'    !! setxattr 失败(示例 {rel}): {ex}')
+                        globals()['SELINUX_WARNED'] = True
             fsc.append((rel, mode, uid, gid, caps))
     with open('fs_config', 'w') as f:
         for rel, mode, uid, gid, caps in sorted(fsc):
             f.write(f'{rel} {mode:o} {uid} {gid} {caps:x}\n')
     P(f'    条目 {len(fsc)}')
 
-    P('[8] 生成 file_contexts')
+    P('[9] 生成 file_contexts')
     fc = os.path.join(DEVICE_SRC, 'sepolicy', 'vendor', 'file_contexts')
     lines = []
     if os.path.isfile(fc):
@@ -275,7 +348,7 @@ def main():
     open('file_contexts', 'w').write('\n'.join(lines) + '\n')
     P(f'    规则 {len(lines)} 条')
 
-    P('[9] 统计')
+    P('[10] 统计')
     n = sz = 0
     for root, dirs, files in os.walk(STAGING):
         for name in files:
